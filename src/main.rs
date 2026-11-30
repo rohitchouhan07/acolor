@@ -13,10 +13,6 @@ use clap::{Parser, Subcommand};
 
 use crate::output::Format;
 
-/// Generate color palettes from sound.
-///
-/// Analyzes an audio file (or the microphone) and turns its notes,
-/// loudness and texture into a palette.
 #[derive(Parser, Debug)]
 #[command(name = "acolor", version)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -30,7 +26,6 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// List available input devices
     Devices,
 }
 
