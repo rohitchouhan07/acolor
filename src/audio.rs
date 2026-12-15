@@ -12,7 +12,7 @@ use std::{
 use indicatif::{ProgressBar, ProgressStyle};
 use rodio::{
     Decoder, Source,
-    microphone::{Input, MicrophoneBuilder, available_inputs},
+    microphone::{Input, Microphone, MicrophoneBuilder, available_inputs},
 };
 
 /// Mono audio ready for analysis.
@@ -39,8 +39,7 @@ pub fn load(path: &Path) -> Result<Audio, Box<dyn Error>> {
         return Ok(from_source(decoder));
     }
 
-    let file =
-        File::open(path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    let file = File::open(path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
     let decoder =
         Decoder::try_from(file).map_err(|e| format!("could not decode {}: {e}", path.display()))?;
     Ok(from_source(decoder))
@@ -100,7 +99,9 @@ fn find_device(query: &str) -> Result<Input, Box<dyn Error>> {
     inputs
         .into_iter()
         .find(|input| input.to_string().to_lowercase().contains(&needle))
-        .ok_or_else(|| format!("no input device matching \"{query}\" (see `acolor devices`)").into())
+        .ok_or_else(|| {
+            format!("no input device matching \"{query}\" (see `acolor devices`)").into()
+        })
 }
 
 /// Extra time we wait past the requested duration before deciding the mic
@@ -113,6 +114,17 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Skip the first half second: mics often click or ramp up when opened.
 const TRIM_START_MS: u32 = 500;
+
+/// Opens the given (or default) microphone. Call this on the thread that
+/// will read from it: cpal streams can't be moved between threads on every
+/// platform.
+fn open_mic(device: Option<&str>) -> Result<Microphone, Box<dyn Error>> {
+    let builder = match device {
+        Some(query) => MicrophoneBuilder::new().device(find_device(query)?)?,
+        None => MicrophoneBuilder::new().default_device()?,
+    };
+    Ok(builder.default_config()?.open_stream()?)
+}
 
 /// Records `secs` seconds from the given (or default) microphone.
 ///
@@ -136,11 +148,7 @@ pub fn record_mic(secs: u8, device: Option<&str>) -> Result<Audio, Box<dyn Error
     // moved between threads on every platform.
     thread::spawn(move || {
         let result = (|| -> Result<_, Box<dyn Error>> {
-            let builder = match &device {
-                Some(query) => MicrophoneBuilder::new().device(find_device(query)?)?,
-                None => MicrophoneBuilder::new().default_device()?,
-            };
-            let mut mic = builder.default_config()?.open_stream()?;
+            let mut mic = open_mic(device.as_deref())?;
             let channels = mic.channels().get();
             let sample_rate = mic.sample_rate();
 
@@ -220,6 +228,219 @@ fn check_length(len: usize, channels: u16, sample_rate: u32, secs: u8) -> Result
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Live microphone
+// ---------------------------------------------------------------------------
+
+/// How much audio the mic thread collects before handing it over: 20 ms.
+const LIVE_CHUNK_MS: usize = 20;
+
+/// Live mode gives up once no audio has arrived for this long.
+const LIVE_STALL: Duration = Duration::from_secs(3);
+
+const DEVICE_HINT: &str = "Check that no other app has exclusive access to it, \
+                           or pick another device with --device";
+
+const PLAYBACK_HINT: &str = "Capturing playback needs PipeWire or PulseAudio \
+                             (with the ALSA \"pulse\" device). Use --mic to \
+                             record from a microphone instead";
+
+/// Where live mode listens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveSource {
+    /// A microphone, by index or name (None = the default one)
+    Mic(Option<String>),
+    /// Whatever the computer is playing
+    Playback,
+}
+
+impl LiveSource {
+    /// Short name for the status line.
+    pub fn label(&self) -> &'static str {
+        match self {
+            LiveSource::Mic(_) => "mic",
+            LiveSource::Playback => "playback",
+        }
+    }
+
+    fn hint(&self) -> &'static str {
+        match self {
+            LiveSource::Mic(_) => DEVICE_HINT,
+            LiveSource::Playback => PLAYBACK_HINT,
+        }
+    }
+}
+
+/// PulseAudio's name for the monitor of the current default output: a
+/// source that carries whatever is being played. PipeWire understands it too.
+#[cfg(target_os = "linux")]
+const DEFAULT_MONITOR: &str = "@DEFAULT_MONITOR@";
+
+/// Points this process's PulseAudio recordings at the default output's
+/// monitor, so opening the "pulse" input captures what's playing. This only
+/// affects acolor, not the system's default input. A PULSE_SOURCE the user
+/// set themselves (to capture a specific output) is left alone.
+///
+/// Must be called before any other thread starts: changing the environment
+/// while another thread reads it is undefined behavior.
+pub fn prepare_playback_capture() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("PULSE_SOURCE").is_none() {
+        // SAFETY: main calls this right after parsing arguments, before
+        // any thread has been spawned
+        unsafe { std::env::set_var("PULSE_SOURCE", DEFAULT_MONITOR) };
+    }
+}
+
+/// Opens the input that carries what the computer is playing.
+///
+/// ALSA itself can't record playback, but PipeWire and PulseAudio can: their
+/// ALSA "pulse" device records from PULSE_SOURCE, which
+/// [`prepare_playback_capture`] set to the default output's monitor.
+#[cfg(target_os = "linux")]
+fn open_playback() -> Result<Microphone, Box<dyn Error>> {
+    let input = available_inputs()?
+        .into_iter()
+        .find(|input| input.to_string().to_lowercase().contains("pulse"))
+        .ok_or("no \"pulse\" input device found")?;
+    Ok(MicrophoneBuilder::new()
+        .device(input)?
+        .default_config()?
+        .open_stream()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_playback() -> Result<Microphone, Box<dyn Error>> {
+    Err("capturing playback is only supported on Linux for now. \
+         Use --mic to record from a microphone instead"
+        .into())
+}
+
+fn open_input(source: &LiveSource) -> Result<Microphone, Box<dyn Error>> {
+    match source {
+        LiveSource::Mic(device) => open_mic(device.as_deref()),
+        LiveSource::Playback => open_playback(),
+    }
+}
+
+enum LiveMsg {
+    Audio(Vec<f32>),
+    Failed(String),
+}
+
+/// An audio input that keeps recording on its own thread until the program
+/// exits. Call [`LiveMic::drain_into`] regularly to collect the audio.
+pub struct LiveMic {
+    rx: mpsc::Receiver<LiveMsg>,
+    pub sample_rate: NonZero<u32>,
+    last_audio: Instant,
+    /// Samples still to drop from the start of the stream (see TRIM_START_MS)
+    to_skip: usize,
+    hint: &'static str,
+}
+
+/// Starts recording from `source`. Returns once the input is open, with the
+/// same stall handling as [`record_mic`].
+pub fn start_live(source: &LiveSource) -> Result<LiveMic, Box<dyn Error>> {
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<NonZero<u32>, String>>();
+    let (tx, rx) = mpsc::channel::<LiveMsg>();
+    let hint = source.hint();
+    let what = source.label();
+    let source = source.clone();
+
+    thread::spawn(move || {
+        let mut mic = match open_input(&source) {
+            Ok(mic) => mic,
+            Err(e) => {
+                let _ = ready_tx.send(Err(e.to_string()));
+                return;
+            }
+        };
+        let channels = mic.channels().get();
+        let sample_rate = mic.sample_rate();
+        if ready_tx.send(Ok(sample_rate)).is_err() {
+            return; // nobody waiting any more
+        }
+
+        let chunk_len =
+            (sample_rate.get() as usize * LIVE_CHUNK_MS / 1000).max(1) * channels as usize;
+        let mut chunk = Vec::with_capacity(chunk_len);
+        let mut last_sample = Instant::now();
+        loop {
+            match mic.next() {
+                Some(sample) => {
+                    chunk.push(sample);
+                    last_sample = Instant::now();
+                    if chunk.len() >= chunk_len {
+                        if tx.send(LiveMsg::Audio(to_mono(&chunk, channels))).is_err() {
+                            return; // receiver dropped: stop recording
+                        }
+                        chunk.clear();
+                    }
+                }
+                // Same recoverable-error quirk as in record_mic
+                None if last_sample.elapsed() < STALL_TIMEOUT => {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                None => {
+                    let _ = tx.send(LiveMsg::Failed("the audio stream stopped".into()));
+                    return;
+                }
+            }
+        }
+    });
+
+    let sample_rate = match ready_rx.recv_timeout(RECORD_GRACE) {
+        Ok(Ok(sample_rate)) => sample_rate,
+        Ok(Err(e)) => return Err(format!("could not open {what} input: {e}. {hint}").into()),
+        Err(_) => {
+            return Err(format!("{what} input did not start (timed out). {hint}").into());
+        }
+    };
+    Ok(LiveMic {
+        rx,
+        sample_rate,
+        last_audio: Instant::now(),
+        to_skip: sample_rate.get() as usize * TRIM_START_MS as usize / 1000,
+        hint,
+    })
+}
+
+impl LiveMic {
+    /// Appends all audio recorded since the last call to `buffer`, without
+    /// waiting. Fails if the stream died or has delivered nothing for a while.
+    pub fn drain_into(&mut self, buffer: &mut Vec<f32>) -> Result<(), Box<dyn Error>> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(LiveMsg::Audio(chunk)) => {
+                    self.last_audio = Instant::now();
+                    self.to_skip = append_after_skip(&chunk, self.to_skip, buffer);
+                }
+                Ok(LiveMsg::Failed(e)) => {
+                    return Err(format!("audio input stopped: {e}. {}", self.hint).into());
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("recording thread crashed".into());
+                }
+            }
+        }
+        if self.last_audio.elapsed() > LIVE_STALL {
+            let hint = self.hint;
+            return Err(format!("audio input stopped delivering audio. {hint}").into());
+        }
+        Ok(())
+    }
+}
+
+/// Appends `chunk` to `buffer`, dropping its first `skip` samples.
+/// Returns how many samples are still left to skip in later chunks.
+fn append_after_skip(chunk: &[f32], skip: usize, buffer: &mut Vec<f32>) -> usize {
+    let dropped = skip.min(chunk.len());
+    buffer.extend_from_slice(&chunk[dropped..]);
+    skip - dropped
+}
+
 /// Plays audio back through the default output (used by --debug).
 pub fn play(audio: &Audio) -> Result<(), Box<dyn Error>> {
     eprintln!("Playing recording...");
@@ -262,6 +483,18 @@ mod tests {
         // Stream died after ~2s of a 5s recording
         let err = check_length(176_400, 2, 44_100, 5).unwrap_err();
         assert!(err.contains("got 2.0s of 5s"), "got: {err}");
+    }
+
+    #[test]
+    fn live_trim_spans_several_chunks() {
+        let mut buffer = Vec::new();
+        // 5 samples to skip, arriving in chunks of 3
+        let left = append_after_skip(&[1.0, 2.0, 3.0], 5, &mut buffer);
+        assert_eq!((left, buffer.len()), (2, 0));
+        let left = append_after_skip(&[4.0, 5.0, 6.0], left, &mut buffer);
+        assert_eq!((left, buffer.clone()), (0, vec![6.0]));
+        append_after_skip(&[7.0], left, &mut buffer);
+        assert_eq!(buffer, vec![6.0, 7.0]);
     }
 
     #[test]

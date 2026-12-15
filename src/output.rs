@@ -19,7 +19,7 @@ pub enum Format {
     Term,
 }
 
-fn hex(&(r, g, b): &Rgb) -> String {
+pub(crate) fn hex(&(r, g, b): &Rgb) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
@@ -48,19 +48,28 @@ pub fn render(palette: &[Rgb], format: Format) -> String {
             writeln!(out, "}}").unwrap();
         }
         Format::Gpl => {
-            writeln!(out, "GIMP Palette\nName: acolor\nColumns: {}\n#", palette.len()).unwrap();
+            writeln!(
+                out,
+                "GIMP Palette\nName: acolor\nColumns: {}\n#",
+                palette.len()
+            )
+            .unwrap();
             for (i, &(r, g, b)) in palette.iter().enumerate() {
                 writeln!(out, "{r:3} {g:3} {b:3}\tacolor-{}", i + 1).unwrap();
             }
         }
         Format::Term => {
-            let cols = console::Term::stdout()
-                .size_checked()
-                .map_or(DEFAULT_COLS, |(_, cols)| cols as usize);
-            out = render_swatches(palette, cols, ColorMode::detect());
+            out = render_swatches(palette, terminal_cols(), ColorMode::detect());
         }
     }
     out
+}
+
+/// Width of the terminal stdout is attached to, or DEFAULT_COLS if unknown.
+pub(crate) fn terminal_cols() -> usize {
+    console::Term::stdout()
+        .size_checked()
+        .map_or(DEFAULT_COLS, |(_, cols)| cols as usize)
 }
 
 // ---------------------------------------------------------------------------
@@ -88,17 +97,26 @@ impl ColorMode {
     /// (Ghostty, kitty, WezTerm, iTerm2, GNOME Terminal, Alacritty, ...).
     /// Anything else gets the 256-color approximation, which every modern
     /// terminal supports, rather than risking garbage escape codes.
-    fn detect() -> Self {
+    pub(crate) fn detect() -> Self {
         match std::env::var("COLORTERM").as_deref() {
             Ok("truecolor" | "24bit") => ColorMode::TrueColor,
             _ => ColorMode::Ansi256,
         }
     }
 
+    /// Escape code that sets the background color.
     fn bg(self, (r, g, b): Rgb) -> String {
         match self {
             ColorMode::TrueColor => format!("\x1b[48;2;{r};{g};{b}m"),
             ColorMode::Ansi256 => format!("\x1b[48;5;{}m", to_ansi256((r, g, b))),
+        }
+    }
+
+    /// Escape code that sets the text (foreground) color.
+    pub(crate) fn fg(self, (r, g, b): Rgb) -> String {
+        match self {
+            ColorMode::TrueColor => format!("\x1b[38;2;{r};{g};{b}m"),
+            ColorMode::Ansi256 => format!("\x1b[38;5;{}m", to_ansi256((r, g, b))),
         }
     }
 }
@@ -108,7 +126,9 @@ impl ColorMode {
 fn to_ansi256((r, g, b): Rgb) -> u8 {
     const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
     let nearest_level = |v: u8| -> usize {
-        (0..6).min_by_key(|&i| (LEVELS[i] as i32 - v as i32).abs()).unwrap()
+        (0..6)
+            .min_by_key(|&i| (LEVELS[i] as i32 - v as i32).abs())
+            .unwrap()
     };
     let dist = |(r2, g2, b2): Rgb| -> i32 {
         let d = |a: u8, b: u8| (a as i32 - b as i32).pow(2);
@@ -136,7 +156,11 @@ fn to_ansi256((r, g, b): Rgb) -> u8 {
 fn text_color_for(bg: Rgb) -> &'static str {
     let linear = |c: u8| {
         let c = c as f32 / 255.0;
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
     };
     let luminance = 0.2126 * linear(bg.0) + 0.7152 * linear(bg.1) + 0.0722 * linear(bg.2);
     if luminance > 0.179 {
@@ -166,7 +190,9 @@ pub fn render_swatches(palette: &[Rgb], cols: usize, mode: ColorMode) -> String 
 
     let usable = cols.saturating_sub(MARGIN);
     let per_line = (usable / (MIN_SWATCH + GAP)).clamp(1, palette.len());
-    let width = (usable / per_line).saturating_sub(GAP).clamp(MIN_SWATCH, MAX_SWATCH);
+    let width = (usable / per_line)
+        .saturating_sub(GAP)
+        .clamp(MIN_SWATCH, MAX_SWATCH);
     let margin = " ".repeat(MARGIN);
     let gap = " ".repeat(GAP);
 
@@ -214,8 +240,20 @@ fn lerp(a: u8, b: u8, t: f32) -> u8 {
 /// 0.0 outside the rounded corners, 1.0 inside, with a 1px antialiased edge.
 fn corner_alpha(x: u32, y: u32, w: u32, h: u32, r: f32) -> f32 {
     let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-    let cx = if px < r { r } else if px > w as f32 - r { w as f32 - r } else { return 1.0 };
-    let cy = if py < r { r } else if py > h as f32 - r { h as f32 - r } else { return 1.0 };
+    let cx = if px < r {
+        r
+    } else if px > w as f32 - r {
+        w as f32 - r
+    } else {
+        return 1.0;
+    };
+    let cy = if py < r {
+        r
+    } else if py > h as f32 - r {
+        h as f32 - r
+    } else {
+        return 1.0;
+    };
     let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
     (r - dist + 0.5).clamp(0.0, 1.0)
 }
@@ -246,7 +284,11 @@ pub fn save_palette_card(palette: &[Rgb], path: &Path) -> Result<(), Box<dyn Err
             let f = t - i as f32;
             let f = f * f * (3.0 - 2.0 * f); // smoothstep for softer transitions
             let (c0, c1) = (palette[i], palette[i + 1]);
-            (lerp(c0.0, c1.0, f), lerp(c0.1, c1.1, f), lerp(c0.2, c1.2, f))
+            (
+                lerp(c0.0, c1.0, f),
+                lerp(c0.1, c1.1, f),
+                lerp(c0.2, c1.2, f),
+            )
         };
 
         let alpha = (corner_alpha(x, y, W, H, RADIUS) * 255.0) as u8;
@@ -348,16 +390,16 @@ mod tests {
     #[test]
     fn text_contrasts_with_background() {
         assert_eq!(text_color_for((255, 255, 255)), "\x1b[30m"); // black on white
-        assert_eq!(text_color_for((250, 250, 60)), "\x1b[30m");  // black on yellow
-        assert_eq!(text_color_for((0, 0, 0)), "\x1b[97m");       // white on black
-        assert_eq!(text_color_for((40, 20, 120)), "\x1b[97m");   // white on indigo
+        assert_eq!(text_color_for((250, 250, 60)), "\x1b[30m"); // black on yellow
+        assert_eq!(text_color_for((0, 0, 0)), "\x1b[97m"); // white on black
+        assert_eq!(text_color_for((40, 20, 120)), "\x1b[97m"); // white on indigo
     }
 
     #[test]
     fn ansi256_conversion() {
-        assert_eq!(to_ansi256((255, 0, 0)), 196);     // pure red in the cube
-        assert_eq!(to_ansi256((0, 0, 0)), 16);        // black in the cube
+        assert_eq!(to_ansi256((255, 0, 0)), 196); // pure red in the cube
+        assert_eq!(to_ansi256((0, 0, 0)), 16); // black in the cube
         assert_eq!(to_ansi256((128, 128, 128)), 244); // mid grey -> grey ramp
-        assert_eq!(to_ansi256((95, 135, 175)), 67);   // exact cube entry
+        assert_eq!(to_ansi256((95, 135, 175)), 67); // exact cube entry
     }
 }
